@@ -45,12 +45,22 @@ var upgrader = websocket.Upgrader{
 	WriteBufferSize: 1024, // Size of the write buffer.
 }
 
+// WebSocket keepalive settings.
+const (
+	writeWait  = 10 * time.Second    // Time allowed to write a message to the peer.
+	pongWait   = 60 * time.Second    // Time allowed to read the next pong message from the peer.
+	pingPeriod = (pongWait * 9) / 10 // Send pings to peer with this period. Must be less than pongWait.
+)
+
 // Global variables used throughout the application.
 var (
 	mapSources       map[string]string  // Stores the available map sources.
 	downloadCancel   context.CancelFunc // Function to cancel an ongoing download.
 	downloading      bool               // Flag to indicate if a download is in progress.
-	downloadingMutex sync.Mutex         // Mutex to protect access to the downloading flag.
+	progress         DownloadProgress   // Progress of the current (or last) download.
+	downloadingMutex sync.Mutex         // Mutex to protect downloading, downloadCancel and progress.
+	clients          = make(map[*client]struct{})
+	clientsMutex     sync.Mutex // Mutex to protect access to clients.
 	cacheDir         *string
 	maxWorkers       *int
 	rateLimit        *int
@@ -107,6 +117,31 @@ type DownloadRequest struct {
 type WorldDownloadRequest struct {
 	MapStyle      string `json:"map_style"`       // The URL of the map tile server.
 	ConvertTo8Bit bool   `json:"convert_to_8bit"` // Whether to convert images to 8-bit PNG.
+}
+
+// DownloadProgress holds the counters of a download so that (re)connecting clients can resync.
+type DownloadProgress struct {
+	Downloading bool `json:"downloading"`
+	Total       int  `json:"total_tiles"`
+	Downloaded  int  `json:"downloaded"`
+	Skipped     int  `json:"skipped"`
+	Failed      int  `json:"failed"`
+}
+
+// client wraps a WebSocket connection and serializes writes to it.
+type client struct {
+	conn *websocket.Conn
+	mu   sync.Mutex
+}
+
+// writeJSON writes a JSON message to the client. Safe for concurrent use.
+func (c *client) writeJSON(v interface{}) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.conn.SetWriteDeadline(time.Now().Add(writeWait)); err != nil {
+		return err
+	}
+	return c.conn.WriteJSON(v)
 }
 
 // WSMessage represents a WebSocket message with a type and data.
@@ -201,13 +236,50 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 		log.Println(err)
 		return
 	}
+	c := &client{conn: conn}
+	clientsMutex.Lock()
+	clients[c] = struct{}{}
+	clientsMutex.Unlock()
+
+	done := make(chan struct{})
 	defer func() {
+		close(done)
+		clientsMutex.Lock()
+		delete(clients, c)
+		clientsMutex.Unlock()
 		if err := conn.Close(); err != nil {
 			log.Printf("Could not close websocket connection: %v", err)
 		}
 	}()
 
+	// Keep the connection alive and detect dead peers with ping/pong.
+	_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	go func() {
+		ticker := time.NewTicker(pingPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ticker.C:
+				if err := conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait)); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	// Tell the (re)connected client about the state of the current or last download.
+	downloadingMutex.Lock()
+	status := progress
+	downloadingMutex.Unlock()
+	sendMessage(c, "download_status", status)
+
 	// Loop to read messages from the WebSocket connection.
+	// Downloads continue in the background if the connection is lost.
 	for {
 		messageType, p, err := conn.ReadMessage()
 		if err != nil {
@@ -227,49 +299,35 @@ func wsHandler(w http.ResponseWriter, r *http.Request) {
 				var req DownloadRequest
 				b, _ := json.Marshal(msg.Data)
 				if err := json.Unmarshal(b, &req); err != nil {
-					sendError(conn, "Invalid download request")
+					sendError(c, "Invalid download request")
 					continue
 				}
-				go handleStartDownload(conn, req)
+				go handleStartDownload(c, req)
 			case "start_world_download":
 				var req WorldDownloadRequest
 				b, _ := json.Marshal(msg.Data)
 				if err := json.Unmarshal(b, &req); err != nil {
-					sendError(conn, "Invalid world download request")
+					sendError(c, "Invalid world download request")
 					continue
 				}
-				go handleStartWorldDownload(conn, req)
+				go handleStartWorldDownload(c, req)
 			case "cancel_download":
-				handleCancelDownload(conn)
+				handleCancelDownload()
 			}
 		}
 	}
 }
 
 // handleStartDownload starts a new download process for a defined area.
-func handleStartDownload(conn *websocket.Conn, req DownloadRequest) {
+func handleStartDownload(c *client, req DownloadRequest) {
 	// Lock the mutex to ensure only one download runs at a time.
-	downloadingMutex.Lock()
-	if downloading {
-		sendError(conn, "Another download is already in progress.")
-		downloadingMutex.Unlock()
+	ctx, ok := beginDownload(c)
+	if !ok {
 		return
 	}
-	downloading = true
-	downloadingMutex.Unlock()
-
-	// Defer setting the downloading flag to false.
-	defer func() {
-		downloadingMutex.Lock()
-		downloading = false
-		downloadingMutex.Unlock()
-	}()
+	defer endDownload()
 
 	log.Printf("Starting download for area: %v, zoom: %d-%d, map style: %s", req.Polygons, req.MinZoom, req.MaxZoom, req.MapStyle)
-
-	// Create a new context to allow for cancellation.
-	var ctx context.Context
-	ctx, downloadCancel = context.WithCancel(context.Background())
 
 	// Get the style name and cache directory.
 	styleName := getStyleName(req.MapStyle)
@@ -277,12 +335,12 @@ func handleStartDownload(conn *websocket.Conn, req DownloadRequest) {
 
 	// Validate the zoom range.
 	if req.MinZoom < 0 || req.MaxZoom > 19 || req.MinZoom > req.MaxZoom {
-		sendError(conn, "Invalid zoom range (must be 0-19, min <= max)")
+		sendError(c, "Invalid zoom range (must be 0-19, min <= max)")
 		return
 	}
 	// Validate the polygons.
 	if len(req.Polygons) == 0 {
-		sendError(conn, "No polygons provided")
+		sendError(c, "No polygons provided")
 		return
 	}
 
@@ -290,38 +348,24 @@ func handleStartDownload(conn *websocket.Conn, req DownloadRequest) {
 	tilesToDownload := getTilesForPolygons(req.Polygons, req.MinZoom, req.MaxZoom)
 
 	// Start the tile download process.
-	downloadTiles(ctx, conn, tilesToDownload, req.MapStyle, styleCacheDir, req.ConvertTo8Bit)
+	downloadTiles(ctx, tilesToDownload, req.MapStyle, styleCacheDir, req.ConvertTo8Bit)
 
 	// If the download was not cancelled
 	if ctx.Err() == nil {
-		sendMessage(conn, "download_complete", nil)
+		broadcast(WSMessage{Type: "download_complete"})
 	}
 }
 
 // handleStartWorldDownload starts a new download process for the entire world.
-func handleStartWorldDownload(conn *websocket.Conn, req WorldDownloadRequest) {
+func handleStartWorldDownload(c *client, req WorldDownloadRequest) {
 	// Lock the mutex to ensure only one download runs at a time.
-	downloadingMutex.Lock()
-	if downloading {
-		sendError(conn, "Another download is already in progress.")
-		downloadingMutex.Unlock()
+	ctx, ok := beginDownload(c)
+	if !ok {
 		return
 	}
-	downloading = true
-	downloadingMutex.Unlock()
-
-	// Defer setting the downloading flag to false.
-	defer func() {
-		downloadingMutex.Lock()
-		downloading = false
-		downloadingMutex.Unlock()
-	}()
+	defer endDownload()
 
 	log.Printf("Starting world download, map style: %s", req.MapStyle)
-
-	// Create a new context to allow for cancellation.
-	var ctx context.Context
-	ctx, downloadCancel = context.WithCancel(context.Background())
 
 	// Get the style name and cache directory.
 	styleName := getStyleName(req.MapStyle)
@@ -331,37 +375,105 @@ func handleStartWorldDownload(conn *websocket.Conn, req WorldDownloadRequest) {
 	tilesToDownload := getWorldTiles()
 
 	// Start the tile download process.
-	downloadTiles(ctx, conn, tilesToDownload, req.MapStyle, styleCacheDir, req.ConvertTo8Bit)
+	downloadTiles(ctx, tilesToDownload, req.MapStyle, styleCacheDir, req.ConvertTo8Bit)
 
 	// If the download was not cancelled
 	if ctx.Err() == nil {
-		sendMessage(conn, "download_complete", nil)
+		broadcast(WSMessage{Type: "download_complete"})
+	}
+}
+
+// beginDownload marks a download as started. It returns false and notifies the
+// client if another download is already in progress.
+func beginDownload(c *client) (context.Context, bool) {
+	downloadingMutex.Lock()
+	if downloading {
+		downloadingMutex.Unlock()
+		sendError(c, "Another download is already in progress.")
+		return nil, false
+	}
+	downloading = true
+	progress = DownloadProgress{Downloading: true}
+	var ctx context.Context
+	ctx, downloadCancel = context.WithCancel(context.Background())
+	downloadingMutex.Unlock()
+	return ctx, true
+}
+
+// endDownload marks the current download as finished.
+func endDownload() {
+	downloadingMutex.Lock()
+	defer downloadingMutex.Unlock()
+	downloading = false
+	progress.Downloading = false
+	if downloadCancel != nil {
+		downloadCancel()
+		downloadCancel = nil
 	}
 }
 
 // handleCancelDownload cancels an ongoing download.
-func handleCancelDownload(conn *websocket.Conn) {
-	if downloadCancel != nil {
-		downloadCancel()
+func handleCancelDownload() {
+	downloadingMutex.Lock()
+	cancel := downloadCancel
+	downloadingMutex.Unlock()
+	if cancel != nil {
+		cancel()
 		log.Printf("Download cancelled by user")
-		sendMessage(conn, "download_cancelled", nil)
+		broadcast(WSMessage{Type: "download_cancelled"})
+	}
+}
+
+// updateProgress updates the download counters for a message sent to clients.
+func updateProgress(msg WSMessage) {
+	downloadingMutex.Lock()
+	defer downloadingMutex.Unlock()
+	switch msg.Type {
+	case "download_started":
+		if data, ok := msg.Data.(map[string]int); ok {
+			progress.Total = data["total_tiles"]
+		}
+	case "tile_downloaded":
+		progress.Downloaded++
+	case "tile_skipped":
+		progress.Skipped++
+	case "tile_failed":
+		progress.Failed++
+	}
+}
+
+// broadcast sends a message to all connected clients. Clients that cannot be
+// written to are disconnected; this never stops a running download.
+func broadcast(msg WSMessage) {
+	clientsMutex.Lock()
+	targets := make([]*client, 0, len(clients))
+	for c := range clients {
+		targets = append(targets, c)
+	}
+	clientsMutex.Unlock()
+
+	for _, c := range targets {
+		if err := c.writeJSON(msg); err != nil {
+			log.Println("Error writing JSON to websocket:", err)
+			_ = c.conn.Close()
+		}
 	}
 }
 
 // downloadTiles downloads a list of tiles concurrently.
-func downloadTiles(ctx context.Context, conn *websocket.Conn, tilesToDownload []Tile, mapStyle, styleCacheDir string, convertTo8Bit bool) {
+func downloadTiles(ctx context.Context, tilesToDownload []Tile, mapStyle, styleCacheDir string, convertTo8Bit bool) {
 	// Create a channel for WebSocket messages.
-	msgChan := make(chan WSMessage)
+	msgChan := make(chan WSMessage, 100)
 	var writerWg sync.WaitGroup
 	writerWg.Add(1)
-	// Start a goroutine to send messages from the channel to the WebSocket connection.
+	// Start a goroutine to send messages from the channel to all connected clients.
+	// It must keep draining the channel even if no client is connected, otherwise
+	// the download workers would block forever.
 	go func() {
 		defer writerWg.Done()
 		for msg := range msgChan {
-			if err := conn.WriteJSON(msg); err != nil {
-				log.Println("Error writing JSON to websocket:", err)
-				return
-			}
+			updateProgress(msg)
+			broadcast(msg)
 		}
 	}()
 
@@ -411,7 +523,7 @@ DownloadLoop:
 	// If the download was not cancelled, send a completion message.
 	if ctx.Err() == nil {
 		log.Printf("Download finished successfully")
-		sendMessage(conn, "tiles_downloaded", nil)
+		broadcast(WSMessage{Type: "tiles_downloaded"})
 	} else {
 		log.Printf("Download failed or was cancelled")
 	}
@@ -781,17 +893,17 @@ func sanitizeStyleName(styleName string) string {
 	return nonAlphanumeric.ReplaceAllString(strings.ReplaceAll(styleName, " ", "-"), "")
 }
 
-// sendMessage sends a WebSocket message.
-func sendMessage(conn *websocket.Conn, msgType string, data interface{}) {
+// sendMessage sends a WebSocket message to a single client.
+func sendMessage(c *client, msgType string, data interface{}) {
 	msg := WSMessage{Type: msgType, Data: data}
-	if err := conn.WriteJSON(msg); err != nil {
+	if err := c.writeJSON(msg); err != nil {
 		log.Println("Error sending message:", err)
 	}
 }
 
 // sendError sends an error message over the WebSocket connection.
-func sendError(conn *websocket.Conn, message string) {
-	sendMessage(conn, "error", map[string]string{"message": message})
+func sendError(c *client, message string) {
+	sendMessage(c, "error", map[string]string{"message": message})
 }
 
 // strToUint32 converts a string to a uint32.
