@@ -75,19 +75,39 @@
     </div>
 
     <script>
-        const socket = new WebSocket(`ws://${window.location.host}/ws`);
+        var socket;
+        var reconnectDelay = 1000;
 
-        socket.onopen = () => {
-            console.log("WebSocket connection established");
-        };
+        // Connect to the server and reconnect automatically if the connection is lost.
+        // Downloads keep running on the server while the browser is disconnected.
+        function connect() {
+            socket = new WebSocket(`ws://${window.location.host}/ws`);
 
-        socket.onclose = () => {
-            console.log("WebSocket connection closed");
-        };
+            socket.onopen = () => {
+                console.log("WebSocket connection established");
+                reconnectDelay = 1000;
+            };
 
-        socket.onerror = (error) => {
-            console.error("WebSocket error:", error);
-        };
+            socket.onclose = () => {
+                console.log(`WebSocket connection closed, reconnecting in ${reconnectDelay / 1000}s`);
+                setTimeout(connect, reconnectDelay);
+                reconnectDelay = Math.min(reconnectDelay * 2, 30000);
+            };
+
+            socket.onerror = (error) => {
+                console.error("WebSocket error:", error);
+            };
+
+            socket.onmessage = onSocketMessage;
+        }
+
+        function sendSocketMessage(message) {
+            if (!socket || socket.readyState !== WebSocket.OPEN) {
+                alert('Not connected to the server. Please try again in a moment.');
+                return;
+            }
+            socket.send(JSON.stringify(message));
+        }
 
         var map = L.map('map').setView([53.55, 10], 13);
         var tileLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -234,7 +254,7 @@
                 }
             };
             console.log('Sending download request with data:', JSON.stringify(data, null, 2));
-            socket.send(JSON.stringify(data));
+            sendSocketMessage(data);
         });
 
         document.getElementById('downloadWorldBtn').addEventListener('click', function() {
@@ -245,11 +265,11 @@
                     convert_to_8bit: document.getElementById('convert_to_8bit').checked
                 }
             };
-            socket.send(JSON.stringify(data));
+            sendSocketMessage(data);
         });
 
         document.getElementById('cancelBtn').addEventListener('click', function() {
-            socket.send(JSON.stringify({type: 'cancel_download'}));
+            sendSocketMessage({type: 'cancel_download'});
         });
 
         document.getElementById('view_cached_tiles').addEventListener('change', function() {
@@ -283,55 +303,91 @@
         var skippedTiles = 0;
         var failedTiles = 0;
 
-        socket.onmessage = (event) => {
+        // Only keep the most recent progress rectangles on the map. Drawing one
+        // rectangle per tile exhausts browser memory during large downloads.
+        var MAX_PROGRESS_RECTANGLES = 2000;
+        var progressRectangles = [];
+
+        function addProgressRectangle(data, color) {
+            var bounds = [[data.south, data.west], [data.north, data.east]];
+            var rect = L.rectangle(bounds, { color: color, weight: 1, fill: false }).addTo(downloadProgressLayer);
+            progressRectangles.push(rect);
+            if (progressRectangles.length > MAX_PROGRESS_RECTANGLES) {
+                downloadProgressLayer.removeLayer(progressRectangles.shift());
+            }
+        }
+
+        function clearProgressRectangles() {
+            downloadProgressLayer.clearLayers();
+            progressRectangles = [];
+        }
+
+        function setDownloadingUI(isDownloading) {
+            document.getElementById('downloadBtn').disabled = isDownloading || drawnItems.getLayers().length === 0;
+            document.getElementById('downloadWorldBtn').disabled = isDownloading;
+            document.getElementById('cancelBtn').disabled = !isDownloading;
+        }
+
+        function showSummary(title) {
+            document.getElementById('progress').innerHTML = `${title}<br>` +
+                                  `Downloaded: ${downloadedTiles}<br>` +
+                                  `Skipped: ${skippedTiles}<br>` +
+                                  `Failed: ${failedTiles}<br>` +
+                                  `Total queued: ${totalTiles}`;
+        }
+
+        function onSocketMessage(event) {
             const message = JSON.parse(event.data);
             const data = message.data;
 
             switch (message.type) {
+                case 'download_status':
+                    // Sent on every (re)connect with the server-side state.
+                    var wasDownloading = !document.getElementById('cancelBtn').disabled;
+                    totalTiles = data.total_tiles;
+                    downloadedTiles = data.downloaded;
+                    skippedTiles = data.skipped;
+                    failedTiles = data.failed;
+                    if (data.downloading) {
+                        setDownloadingUI(true);
+                        updateProgress();
+                    } else if (wasDownloading) {
+                        setDownloadingUI(false);
+                        clearProgressRectangles();
+                        showSummary('⚠️ Download ended while disconnected.');
+                    }
+                    break;
                 case 'download_started':
                     totalTiles = data.total_tiles;
                     downloadedTiles = 0;
                     skippedTiles = 0;
                     failedTiles = 0;
-                    downloadProgressLayer.clearLayers();
-                    document.getElementById('downloadBtn').disabled = true;
-                    document.getElementById('downloadWorldBtn').disabled = true;
-                    document.getElementById('cancelBtn').disabled = false;
+                    clearProgressRectangles();
+                    setDownloadingUI(true);
                     updateProgress();
                     break;
                 case 'tile_downloaded':
                     downloadedTiles++;
                     updateProgress();
-                    var bounds = [[data.south, data.west], [data.north, data.east]];
-                    L.rectangle(bounds, { color: "#ff7800", weight: 1, fill: false }).addTo(downloadProgressLayer);
+                    addProgressRectangle(data, "#ff7800");
                     break;
                 case 'tile_skipped':
                     skippedTiles++;
                     updateProgress();
-                    var bounds = [[data.south, data.west], [data.north, data.east]];
-                    L.rectangle(bounds, { color: "#00ff00", weight: 1, fill: false }).addTo(downloadProgressLayer);
+                    addProgressRectangle(data, "#00ff00");
                     break;
                 case 'tile_failed':
                     failedTiles++;
                     updateProgress();
                     break;
                 case 'download_complete':
-                    document.getElementById('downloadBtn').disabled = false;
-                    document.getElementById('downloadWorldBtn').disabled = false;
-                    document.getElementById('cancelBtn').disabled = true;
-                    downloadProgressLayer.clearLayers();
-                    var summary = `✅ Download complete!<br>` +
-                                  `Downloaded: ${downloadedTiles}<br>` +
-                                  `Skipped: ${skippedTiles}<br>` +
-                                  `Failed: ${failedTiles}<br>` +
-                                  `Total queued: ${totalTiles}`;
-                    document.getElementById('progress').innerHTML = summary;
+                    setDownloadingUI(false);
+                    clearProgressRectangles();
+                    showSummary('✅ Download complete!');
                     break;
                 case 'download_cancelled':
-                    document.getElementById('downloadBtn').disabled = false;
-                    document.getElementById('downloadWorldBtn').disabled = false;
-                    document.getElementById('cancelBtn').disabled = true;
-                    downloadProgressLayer.clearLayers();
+                    setDownloadingUI(false);
+                    clearProgressRectangles();
                     document.getElementById('progress').innerHTML = 'Ready';
                     alert('Download cancelled');
                     break;
@@ -343,7 +399,9 @@
                     alert(data.message);
                     break;
             }
-        };
+        }
+
+        connect();
 
         function updateProgress() {
             if (totalTiles === 0) {
